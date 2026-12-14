@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "7,17,27,37,47,57 * * * *" # about every 10 minutes
   workflow_dispatch: # the "Run workflow" button
+    inputs:
+      preview:
+        description: Send a sample message to see the design
+        type: boolean
+        default: false
 
 permissions:
   contents: write # to remember which donations were already posted
@@ -24,6 +29,8 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DONATE_URL: https://flutterwave.com/donate/u9hzsvlptc2b
           SHOW_NAME: first # first | full | none
+          PICTURE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/icon.png
+          PREVIEW: ${{ inputs.preview }}
         run: |
           cat > "$RUNNER_TEMP/notify.js" <<'SCRIPT'
           const fs = require('fs');
@@ -52,7 +59,7 @@ jobs:
 
           async function discord(message) {
             for (let attempt = 1; ; attempt++) {
-              const res = await fetch(env.DISCORD_WEBHOOK_URL, {
+              const res = await fetch(env.DISCORD_WEBHOOK_URL + '?with_components=true', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ allowed_mentions: { parse: [] }, ...message }),
@@ -86,28 +93,45 @@ jobs:
             return name.slice(0, 80).replace(/([\\*_~`|>\[\]()#:.-])/g, '\\$1') || 'Anonymous';
           }
 
+          function money(t) {
+            try {
+              return new Intl.NumberFormat('en-NG', { style: 'currency', currency: t.currency,
+                currencyDisplay: 'narrowSymbol', minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(Number(t.amount));
+            } catch {
+              return `${t.currency} ${t.amount}`;
+            }
+          }
+
           function embed(t) {
             const name = donorName(t);
             const [ref, verse] = VERSES[Math.floor(Math.random() * VERSES.length)];
-            const amount = `${t.currency} ${Number(t.amount).toLocaleString('en')}`;
             return {
               embeds: [{
-                title: '🎉 New Donation Received!',
-                color: 0x2ecc71,
-                fields: [
-                  { name: '👤 Donor', value: name, inline: true },
-                  { name: '💰 Amount', value: amount, inline: true },
-                  { name: `📖 ${ref}`, value: `> ${verse}` },
-                  { name: '​', value: `Thank you so much for the support, **${name}**! ❤️\n[💖 Make a Donation](${env.DONATE_URL})` },
-                ],
+                author: { name: '🎉 New Donation Received!' },
+                description: [
+                  `# ${money(t)}`,
+                  `**${name}** just showed some love. Thank you so much! ❤️`,
+                  '',
+                  `> *${verse}*`,
+                  `> **— ${ref}**`,
+                ].join('\n'),
+                color: 0xf1c40f,
+                thumbnail: env.PICTURE_URL ? { url: env.PICTURE_URL } : undefined,
+                footer: { text: 'MarvRisingStar • God bless you 🙏' },
                 timestamp: new Date(t.created_at || Date.now()).toISOString(),
               }],
+              components: [{ type: 1, components: [{ type: 2, style: 5, label: '💖 Make a Donation', url: env.DONATE_URL }] }],
             };
           }
 
           async function main() {
             for (const key of ['FLW_SECRET_KEY', 'DISCORD_WEBHOOK_URL']) {
               if (!env[key]) throw new Error(`Missing secret: ${key}`);
+            }
+            if (env.PREVIEW === 'true') {
+              const sample = embed({ amount: 1000, currency: 'NGN', customer: { name: 'Sample' } });
+              await discord({ content: '🧪 Preview only, not a real donation.', ...sample });
+              return console.log('Preview sent.');
             }
             const now = Date.now();
             const state = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, 'utf8')) : null;
