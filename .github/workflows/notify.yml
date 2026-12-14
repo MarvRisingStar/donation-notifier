@@ -1,0 +1,162 @@
+name: Donation notifier
+
+on:
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *" # about every 10 minutes
+  workflow_dispatch: # the "Run workflow" button
+
+permissions:
+  contents: write # to remember which donations were already posted
+
+concurrency:
+  group: donation-notifier
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Post new donations to Discord
+        env:
+          FLW_SECRET_KEY: ${{ secrets.FLW_SECRET_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DONATE_URL: https://flutterwave.com/donate/u9hzsvlptc2b
+          SHOW_NAME: first # first | full | none
+        run: |
+          cat > "$RUNNER_TEMP/notify.js" <<'SCRIPT'
+          const fs = require('fs');
+          const env = process.env;
+          const API = env.FLW_API_BASE || 'https://api.flutterwave.com/v3';
+          const FILE = 'state.json';
+          const DAY = 86400000;
+          const date = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+          async function successfulPayments(from, to) {
+            const all = [];
+            for (let page = 1, pages = 1; page <= pages; page++) {
+              const res = await fetch(`${API}/transactions?from=${from}&to=${to}&status=successful&page=${page}`, {
+                headers: { Authorization: `Bearer ${env.FLW_SECRET_KEY}` },
+                signal: AbortSignal.timeout(20000),
+              });
+              const body = await res.json().catch(() => ({}));
+              if (!res.ok || body.status !== 'success' || !Array.isArray(body.data)) {
+                throw new Error(`Flutterwave error ${res.status}: ${body.message || 'unexpected reply'}`);
+              }
+              all.push(...body.data);
+              pages = body.meta?.page_info?.total_pages || 1;
+            }
+            return all.filter((t) => t.status === 'successful');
+          }
+
+          async function discord(message) {
+            for (let attempt = 1; ; attempt++) {
+              const res = await fetch(env.DISCORD_WEBHOOK_URL, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ allowed_mentions: { parse: [] }, ...message }),
+                signal: AbortSignal.timeout(15000),
+              });
+              if (res.ok) return;
+              if (res.status !== 429 || attempt === 4) throw new Error(`Discord error ${res.status}`);
+              const wait = (await res.json().catch(() => ({}))).retry_after || 2;
+              await new Promise((r) => setTimeout(r, Math.min(wait, 30) * 1000));
+            }
+          }
+
+          // Bible verses (King James Version). One is picked at random for each donation.
+          const VERSES = [
+            ['2 Corinthians 9:7', 'Every man according as he purposeth in his heart, so let him give; not grudgingly, or of necessity: for God loveth a cheerful giver.'],
+            ['Acts 20:35', 'It is more blessed to give than to receive.'],
+            ['Luke 6:38', 'Give, and it shall be given unto you; good measure, pressed down, and shaken together, and running over.'],
+            ['Proverbs 19:17', 'He that hath pity upon the poor lendeth unto the LORD; and that which he hath given will he pay him again.'],
+            ['Proverbs 22:9', 'He that hath a bountiful eye shall be blessed; for he giveth of his bread to the poor.'],
+            ['Hebrews 13:16', 'But to do good and to communicate forget not: for with such sacrifices God is well pleased.'],
+            ['Galatians 6:9', 'And let us not be weary in well doing: for in due season we shall reap, if we faint not.'],
+            ['Philippians 4:19', 'But my God shall supply all your need according to his riches in glory by Christ Jesus.'],
+            ['Matthew 5:16', 'Let your light so shine before men, that they may see your good works, and glorify your Father which is in heaven.'],
+            ['Numbers 6:24', 'The LORD bless thee, and keep thee.'],
+          ];
+
+          function donorName(t) {
+            let name = String(t.customer?.name || '').trim();
+            if (env.SHOW_NAME === 'none') name = '';
+            else if (env.SHOW_NAME !== 'full') name = name.split(/\s+/)[0];
+            return name.slice(0, 80).replace(/([\\*_~`|>\[\]()#:.-])/g, '\\$1') || 'Anonymous';
+          }
+
+          function embed(t) {
+            const name = donorName(t);
+            const [ref, verse] = VERSES[Math.floor(Math.random() * VERSES.length)];
+            const amount = `${t.currency} ${Number(t.amount).toLocaleString('en')}`;
+            return {
+              embeds: [{
+                title: '🎉 New Donation Received!',
+                color: 0x2ecc71,
+                fields: [
+                  { name: '👤 Donor', value: name, inline: true },
+                  { name: '💰 Amount', value: amount, inline: true },
+                  { name: `📖 ${ref}`, value: `> ${verse}` },
+                  { name: '​', value: `Thank you so much for the support, **${name}**! ❤️\n[💖 Make a Donation](${env.DONATE_URL})` },
+                ],
+                timestamp: new Date(t.created_at || Date.now()).toISOString(),
+              }],
+            };
+          }
+
+          async function main() {
+            for (const key of ['FLW_SECRET_KEY', 'DISCORD_WEBHOOK_URL']) {
+              if (!env[key]) throw new Error(`Missing secret: ${key}`);
+            }
+            const now = Date.now();
+            const state = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, 'utf8')) : null;
+            const since = state ? Date.parse(state.savedAt) : now;
+            const payments = await successfulPayments(date(since - 3 * DAY), date(now + DAY));
+
+            // state.json holds only transaction ids and dates: no names, emails or amounts.
+            const seen = state ? state.seen : {};
+            const save = () => {
+              for (const [id, day] of Object.entries(seen)) {
+                if (day < date(now - 5 * DAY)) delete seen[id];
+              }
+              fs.writeFileSync(FILE, JSON.stringify({ savedAt: new Date(now).toISOString(), seen }, null, 1) + '\n');
+            };
+            const mark = (t) => { seen[t.id] = date(Date.parse(t.created_at) || now); };
+
+            if (!state) {
+              // First run: don't announce old donations.
+              await discord({ content: '✅ Donation notifier connected. New donations will appear here.' });
+              payments.forEach(mark);
+              save();
+              console.log('First run: connected.');
+              return;
+            }
+
+            const fresh = payments.filter((t) => !seen[t.id]).sort((a, b) => a.id - b.id);
+            for (const t of fresh) {
+              await discord(embed(t));
+              mark(t);
+              // Keep the old savedAt until every post succeeds, so none are skipped.
+              fs.writeFileSync(FILE, JSON.stringify({ savedAt: state.savedAt, seen }, null, 1) + '\n');
+            }
+            // Also save monthly, so GitHub doesn't switch the schedule off for inactivity.
+            if (fresh.length || now - since > 30 * DAY) save();
+            console.log(`Posted ${fresh.length} new donation(s).`);
+          }
+
+          main().catch((e) => { console.error(e.message); process.exit(1); });
+          SCRIPT
+          node "$RUNNER_TEMP/notify.js"
+
+      - name: Remember what was posted
+        if: always()
+        run: |
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update notifier state"
+          git pull --rebase
+          git push
